@@ -5,12 +5,11 @@ import { api, getStoredToken } from "../lib/api";
 import { startLiveCoach } from "../lib/startLiveCoach";
 import {
   defaultAudioInputMode,
-  isMacOsTauri,
   isSystemAudioSupportedOnPlatform,
   macOsSystemAudioHelpText,
 } from "../lib/systemAudio";
 import { useCoachState } from "../hooks/useCoachState";
-import { requestMicrophonePermission, PermissionState } from "../lib/permissions";
+import { requestMicrophonePermission, verifyMicrophoneWorks, PermissionState } from "../lib/permissions";
 import { AudioInputMode } from "../stores/coachTypes";
 import { retryCoachConnection, stopCoachSession } from "../stores/sessionStore";
 
@@ -22,10 +21,10 @@ type Session = {
 };
 
 function listeningHint(mode: string) {
-  if (mode === "system") return "Listening to call/system audio from your screen share";
-  if (mode === "both") return "Listening to call audio + your microphone";
-  if (mode === "browser") return "Listening via live speech recognition (microphone)";
-  if (mode === "server") return "Listening via server transcription (microphone)";
+  if (mode === "system") return "Listening to your call";
+  if (mode === "both") return "Listening to your call and microphone";
+  if (mode === "browser") return "Offline speech recognition active";
+  if (mode === "server") return "Listening via microphone";
   return "Not listening yet";
 }
 
@@ -71,37 +70,42 @@ export function CoachPage() {
     setPermissionMessage("");
     const result = await requestMicrophonePermission();
     setMicPermission(result);
-    if (result === "granted") {
-      setPermissionMessage(
-        "Microphone enabled. LockedIn Copilot should now appear in System Settings → Privacy & Security → Microphone.",
-      );
-    } else if (result === "denied") {
-      setPermissionMessage(
-        "Microphone access denied. Open System Settings → Privacy & Security → Microphone, allow LockedIn Copilot, then restart the app.",
-      );
-    } else {
-      setPermissionMessage("Microphone access is not available in this environment.");
+    if (result !== "granted") {
+      if (result === "denied") {
+        setPermissionMessage(
+          "Microphone access denied. Open System Settings → Privacy & Security → Microphone, allow LockedIn Copilot, then restart the app.",
+        );
+      } else {
+        setPermissionMessage("Microphone access is not available in this environment.");
+      }
+      return;
+    }
+
+    const verification = await verifyMicrophoneWorks();
+    setPermissionMessage(verification.message);
+    if (!verification.ok) {
+      setMicPermission("denied");
     }
   }
 
   async function handleStartCoaching() {
     setStartError("");
-    const selected = sessions.find((s) => s.id === sessionId);
-    if (!selected) {
-      setStartError("Select a session first.");
-      return;
-    }
+    const selected = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
     setStarting(true);
     try {
-      await startLiveCoach({
-        sessionId: selected.id,
-        title: selected.title,
+      const newSessionId = await startLiveCoach({
+        sessionId: selected?.id,
+        title: selected?.title || "Live coaching",
         config: {
-          mode: selected.config?.mode,
-          company: selected.config?.company,
+          mode: selected?.config?.mode || "behavioral",
+          company: selected?.config?.company || "",
         },
         audioInput,
       });
+      if (!selected) {
+        setSessionId(newSessionId);
+        api.listSessions().then((list) => setSessions(list as Session[])).catch(() => undefined);
+      }
     } catch (err) {
       const message =
         err instanceof Error
@@ -110,7 +114,7 @@ export function CoachPage() {
             ? err
             : err && typeof err === "object" && "message" in err && typeof (err as { message: unknown }).message === "string"
               ? (err as { message: string }).message
-              : "Could not start audio capture.";
+              : "Could not start coaching. Check microphone access and try again.";
       setStartError(message);
       try {
         await invoke("hide_overlay");
@@ -147,8 +151,8 @@ export function CoachPage() {
           </div>
         </div>
         <p className="muted">
-          Start coaching opens the floating overlay and attaches it to this session. Speak questions aloud
-          (or use ⌘⇧M to mark the last heard line as a question).
+          Start coaching opens the floating overlay. No session selected? A new one is created automatically.
+          Speak questions aloud (or use ⌘⇧M to mark the last heard line as a question).
         </p>
       </section>
 
@@ -156,7 +160,7 @@ export function CoachPage() {
         <div>
           <label htmlFor="session">Session</label>
           <select id="session" value={sessionId} onChange={(e) => setSessionId(e.target.value)} disabled={active}>
-            <option value="">Select session</option>
+            <option value="">Auto-create session</option>
             {sessions.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.title} ({s.status})
@@ -172,16 +176,16 @@ export function CoachPage() {
             onChange={(e) => setAudioInput(e.target.value as AudioInputMode)}
             disabled={active}
           >
-            <option value="mic">Microphone — recommended on macOS</option>
             {systemAudioAvailable && (
-              <option value="system">Call audio (system)</option>
+              <option value="system">Call audio (system) — recommended on macOS</option>
             )}
+            <option value="mic">Microphone</option>
             {systemAudioAvailable && <option value="both">Call audio + microphone</option>}
           </select>
         </div>
         <div className="controls">
           {!active ? (
-            <button className="primary" disabled={!sessionId || starting} onClick={() => void handleStartCoaching()}>
+            <button className="primary" disabled={starting || active} onClick={() => void handleStartCoaching()}>
               {starting ? "Starting…" : "Start coaching"}
             </button>
           ) : (
@@ -195,16 +199,15 @@ export function CoachPage() {
           <span className="badge">{coach.connectionState}</span>
           <span className="badge">{coach.fsmState}</span>
         </div>
-        {(isMacOsTauri() || !systemAudioAvailable) && (
-          <p className="hint">{macOsSystemAudioHelpText()}</p>
-        )}
+        {systemAudioAvailable && <p className="hint">{macOsSystemAudioHelpText()}</p>}
       </section>
 
       <section className="card grid">
         <h3>Permissions</h3>
         <p className="hint">
-          Grant microphone access before your first coaching session. LockedIn Copilot appears in macOS Privacy
-          settings only after you allow access once.
+          Call audio needs Screen & System Audio Recording for the app you are actually running. A permission
+          granted to the installed LockedIn Copilot does not cover `npm run dev`, and macOS only applies a new
+          grant after you quit and reopen that same app. Microphone access is separate and is used for your own voice.
         </p>
         <div className="controls">
           <button type="button" className="secondary" onClick={() => void handleRequestMicrophone()} disabled={active}>
@@ -260,6 +263,10 @@ export function CoachPage() {
               <div>
                 <strong>STT latency</strong>
                 <p>{coach.metrics.lastSttLatencyMs ?? "—"} ms</p>
+              </div>
+              <div>
+                <strong>Last audio sent</strong>
+                <p>{coach.metrics.lastAudioSentAt ? `${Date.now() - coach.metrics.lastAudioSentAt} ms ago` : "—"}</p>
               </div>
               <div>
                 <strong>First token</strong>

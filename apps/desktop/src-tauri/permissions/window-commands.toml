@@ -17,4 +17,6 @@ commands.allow = [
   "show_window",
   "hide_all_windows",
   "quit_app",
+  "start_system_audio_capture",
+  "stop_system_audio_capture",
 ]

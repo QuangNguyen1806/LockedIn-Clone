@@ -5,8 +5,11 @@ type DisplayMediaWithSystemAudio = DisplayMediaStreamOptions & {
   surfaceSwitching?: "include";
 };
 
-const MACOS_SYSTEM_AUDIO_HELP =
-  "macOS desktop apps cannot capture call/system audio reliably. Use Microphone mode and point your mic at the call (or use speakers).";
+const MACOS_NATIVE_SYSTEM_AUDIO_HELP =
+  "Call audio is captured with ScreenCaptureKit. macOS grants Screen & System Audio Recording to one exact app path. The installed LockedIn Copilot and a `npm run dev` build are different apps — enable the one you are running, then quit it completely and reopen it.";
+
+const MACOS_WEBKIT_SYSTEM_AUDIO_HELP =
+  "macOS desktop apps cannot capture call/system audio reliably via the browser. Use Microphone mode and point your mic at the call (or use speakers).";
 
 function waitForAudioTrack(stream: MediaStream, timeoutMs = 4000): Promise<boolean> {
   if (stream.getAudioTracks().length > 0) {
@@ -102,18 +105,20 @@ export function hasDisplayMediaApi(): boolean {
   return typeof navigator.mediaDevices?.getDisplayMedia === "function";
 }
 
-/** System/call audio is viable on this platform (false on macOS desktop app). */
+/** System/call audio is viable on this platform. */
 export function isSystemAudioSupportedOnPlatform(): boolean {
-  if (isMacOsTauri()) return false;
+  if (isMacOsTauri()) return true;
   return hasDisplayMediaApi();
 }
 
 export function defaultAudioInputMode(): "mic" | "system" {
-  return isSystemAudioSupportedOnPlatform() ? "system" : "mic";
+  if (isMacOsTauri()) return "system";
+  return "mic";
 }
 
 export function macOsSystemAudioHelpText(): string {
-  return MACOS_SYSTEM_AUDIO_HELP;
+  if (isMacOsTauri()) return MACOS_NATIVE_SYSTEM_AUDIO_HELP;
+  return MACOS_WEBKIT_SYSTEM_AUDIO_HELP;
 }
 
 export function normalizeAudioInput(input: "mic" | "system" | "both"): "mic" | "system" | "both" {
@@ -123,9 +128,13 @@ export function normalizeAudioInput(input: "mic" | "system" | "both"): "mic" | "
   return input;
 }
 
-export async function requestSystemAudioStream(): Promise<MediaStream> {
-  if (!isSystemAudioSupportedOnPlatform()) {
-    throw new Error(MACOS_SYSTEM_AUDIO_HELP);
+export type SystemAudioSource =
+  | { kind: "native" }
+  | { kind: "display-media"; stream: MediaStream };
+
+export async function requestSystemAudioSource(): Promise<SystemAudioSource> {
+  if (isMacOsTauri()) {
+    return { kind: "native" };
   }
 
   if (!hasDisplayMediaApi()) {
@@ -134,20 +143,39 @@ export async function requestSystemAudioStream(): Promise<MediaStream> {
 
   const stream = await tryCaptureSystemAudio();
   if (stream) {
-    return stream;
+    return { kind: "display-media", stream };
   }
 
   throw new Error(
-    `${MACOS_SYSTEM_AUDIO_HELP} If you tried screen share, confirm LockedIn Copilot is allowed under System Settings → Privacy & Security → Screen & System Audio Recording.`,
+    `${MACOS_WEBKIT_SYSTEM_AUDIO_HELP} If you tried screen share, confirm LockedIn Copilot is allowed under System Settings → Privacy & Security → Screen & System Audio Recording.`,
   );
+}
+
+/** Legacy helper for code paths that still expect a MediaStream. */
+export async function requestSystemAudioStream(): Promise<MediaStream> {
+  const source = await requestSystemAudioSource();
+  if (source.kind === "native") {
+    throw new Error("Use requestSystemAudioSource() for native macOS system audio capture.");
+  }
+  return source.stream;
 }
 
 export function formatSystemAudioError(err: unknown): string {
   const message = err instanceof Error ? err.message : "System audio capture failed";
+  if (
+    message.includes("development binary") ||
+    message.includes("Screen & System Audio Recording") ||
+    message.includes("exact app")
+  ) {
+    return message;
+  }
   if (message.toLowerCase().includes("user gesture")) {
-    return "Screen share must be started by clicking Start coaching. Try again with that button.";
+    return "System audio must be started by clicking Start coaching. Try again with that button.";
   }
   if (message.toLowerCase().includes("not allowed") || message.toLowerCase().includes("permission")) {
+    if (isMacOsTauri()) {
+      return "Screen Recording access denied. Open System Settings → Privacy & Security → Screen Recording, allow LockedIn Copilot, then restart the app.";
+    }
     return "Screen recording access denied. Open System Settings → Privacy & Security → Screen & System Audio Recording, allow LockedIn Copilot, then restart the app.";
   }
   return message;

@@ -150,6 +150,31 @@ html.overlay-root #root {
   color: #94a3b8;
 }
 
+.status-dot.heartbeat {
+  animation: heartbeat-pulse 2s ease-in-out infinite;
+}
+
+.status-dot.audio-active {
+  box-shadow: 0 0 12px #4fd1c5, 0 0 4px #4fd1c5;
+}
+
+@keyframes heartbeat-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+}
+
+.overlay-heard.thinking {
+  color: rgba(226, 232, 240, 0.75);
+  font-style: italic;
+}
+
 .overlay-meta {
   color: rgba(226, 232, 240, 0.62);
   font-size: 0.78rem;

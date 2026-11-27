@@ -13,6 +13,7 @@ from app.database import AsyncSessionLocal
 from app.logging_config import logger
 from app.models import AiOutput, JobQueue, Session, SessionStatus, TranscriptSegment, User
 from app.realtime.transcript_utils import (
+    is_duplicate_transcript,
     is_valid_transcript,
     should_trigger_coaching,
 )
@@ -209,6 +210,7 @@ async def finalize_utterance(
     encoding: str,
     sample_rate: int,
     process_final_question,
+    last_transcript_text: str | None = None,
 ) -> str | None:
     if not speech_buffer:
         return None
@@ -236,6 +238,9 @@ async def finalize_utterance(
         )
         return None
     if not transcript or not is_valid_transcript(transcript.text):
+        return None
+    if is_duplicate_transcript(transcript.text, last_transcript_text):
+        logger.info("stt_duplicate_skipped", session_id=session_id, text=transcript.text[:80])
         return None
 
     coach = should_trigger_coaching(transcript.text)
@@ -281,8 +286,9 @@ async def flush_audio_buffer(
     encoding: str,
     sample_rate: int,
     process_final_question,
-) -> None:
-    await finalize_utterance(
+    last_transcript_text: str | None = None,
+) -> str | None:
+    return await finalize_utterance(
         ws,
         db,
         session_id,
@@ -291,6 +297,7 @@ async def flush_audio_buffer(
         encoding,
         sample_rate,
         process_final_question,
+        last_transcript_text,
     )
 
 
@@ -312,6 +319,7 @@ async def session_websocket(websocket: WebSocket, session_id: str):
     pending_question: str | None = None
     audio_buffer: list[str] = []
     last_heard_text = ""
+    last_emitted_transcript = ""
     last_encoding = "webm"
     last_sample_rate = 16000
 
@@ -442,9 +450,11 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                             last_encoding,
                             last_sample_rate,
                             process_final_question,
+                            last_emitted_transcript or None,
                         )
                         if heard:
                             last_heard_text = heard
+                            last_emitted_transcript = heard
                         continue
                     continue
 
@@ -486,6 +496,18 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 last_sample_rate = message.get("sampleRate", 16000)
                 audio_buffer.clear()
                 audio_buffer.append(chunk)
+                try:
+                    import base64
+
+                    byte_count = len(base64.b64decode(chunk))
+                except Exception:
+                    byte_count = len(chunk)
+                await emit(
+                    websocket,
+                    "debug.audio_received",
+                    session_id,
+                    {"bytes": byte_count, "encoding": last_encoding},
+                )
 
         except WebSocketDisconnect:
             logger.info("websocket_disconnected", session_id=session_id)

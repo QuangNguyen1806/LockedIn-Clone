@@ -6,5 +6,7 @@
   <string>LockedIn Copilot listens to interview questions so it can suggest real-time answers.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>LockedIn Copilot captures call audio from your screen so it can hear interview questions in real time.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>LockedIn Copilot captures system audio so it can transcribe the interviewer during a call.</string>
 </dict>
 </plist>

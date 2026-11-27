@@ -163,11 +163,18 @@ export function OverlayPage() {
     ? coach.currentQuestion || coach.practiceQuestion || ""
     : "";
   const showLiveHeard =
-    coach.livePartial &&
+    Boolean(coach.livePartial) &&
     coach.fsmState !== "idle" &&
     coach.fsmState !== "ended" &&
     coach.livePartial !== questionText;
   const recentTranscript = coach.transcriptFeed.slice(-4);
+  const isListening =
+    sessionActive &&
+    coach.connectionState === "connected" &&
+    coach.listeningMode !== "none" &&
+    coach.turnPhase === "listening";
+  const audioRecentlySent =
+    coach.metrics.lastAudioSentAt !== null && Date.now() - coach.metrics.lastAudioSentAt < 5000;
 
   return (
     <div
@@ -191,7 +198,7 @@ export function OverlayPage() {
           onMouseDown={(e) => void onStatusMouseDown(e)}
         >
           <span
-            className={`status-dot ${statusDot(coach.fsmState, coach.connectionState, coach.thinking, coach.errorRecoverable)}`}
+            className={`status-dot ${statusDot(coach.fsmState, coach.connectionState, coach.thinking, coach.errorRecoverable)} ${isListening ? "heartbeat" : ""} ${audioRecentlySent ? "audio-active" : ""}`}
           />
           <strong>{statusLabel(coach.fsmState, coach.connectionState, coach.thinking, coach.turnPhase)}</strong>
           {meta && <span className="overlay-meta">{meta}</span>}
@@ -218,8 +225,15 @@ export function OverlayPage() {
           ) : (
             <>
               {showLiveHeard && (
-                <div className="overlay-heard" aria-live="polite">
+                <div className={`overlay-heard ${coach.thinking ? "thinking" : ""}`} aria-live="polite">
+                  {coach.thinking && !coach.suggestion ? "Heard: " : ""}
                   {coach.livePartial}
+                </div>
+              )}
+
+              {coach.thinking && !coach.livePartial && !coach.suggestion && (
+                <div className="overlay-heard thinking" aria-live="polite">
+                  Processing what was heard…
                 </div>
               )}
 

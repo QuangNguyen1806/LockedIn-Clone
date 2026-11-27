@@ -1,4 +1,5 @@
 mod backend;
+mod system_audio;
 mod window;
 
 use tauri::{
@@ -91,6 +92,7 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(Mutex::new(backend::BackendState::default()))
+        .manage(Mutex::new(system_audio::SystemAudioState::default()))
         .invoke_handler(tauri::generate_handler![
             window::show_overlay,
             window::hide_overlay,
@@ -107,6 +109,8 @@ pub fn run() {
             window::show_window,
             window::hide_all_windows,
             window::quit_app,
+            system_audio::start_system_audio_capture,
+            system_audio::stop_system_audio_capture,
         ])
         .setup(|app| {
             if let Err(err) = backend::start(app.handle()) {
@@ -189,6 +193,7 @@ pub fn run() {
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
                 backend::shutdown(&app_handle);
+                system_audio::shutdown();
             }
         });
 }

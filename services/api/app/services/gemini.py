@@ -102,18 +102,16 @@ async def gemini_transcribe_audio(audio_b64: str, mime_type: str = "audio/webm")
                     },
                     {
                         "text": (
-                            "You are a speech-to-text engine for live job interviews. "
-                            "Transcribe only the exact words spoken in the attached audio. "
-                            "The speaker is usually an interviewer asking behavioral or technical questions "
-                            "(for example: tell me about yourself, tell me about a time you worked on a team). "
-                            "Output the transcript verbatim with no labels, apologies, or commentary. "
+                            "Transcribe only the exact words spoken in this audio clip. "
+                            "Output the transcript verbatim with no labels, prefixes, or commentary. "
+                            "Do not invent or guess interview questions. "
                             "If the audio is silent or unintelligible, output nothing."
                         )
                     },
                 ],
             }
         ],
-        "generationConfig": {"temperature": 0.1},
+        "generationConfig": {"temperature": 0},
     }
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(url, json=body)

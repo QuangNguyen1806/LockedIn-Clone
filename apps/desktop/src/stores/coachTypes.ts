@@ -26,6 +26,7 @@ export interface CoachMetrics {
   errorCount: number;
   lastSttLatencyMs: number | null;
   firstTokenLatencyMs: number | null;
+  lastAudioSentAt: number | null;
   audioMode: AudioInputMode;
 }
 

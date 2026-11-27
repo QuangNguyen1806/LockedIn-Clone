@@ -63,7 +63,11 @@ export async function startLiveCoach(options: StartLiveCoachOptions): Promise<st
 
   try {
     await stopCoachSession().catch(() => undefined);
-    await api.refreshSessionContext(sessionId).catch(() => undefined);
+    try {
+      await api.refreshSessionContext(sessionId);
+    } catch (err) {
+      console.warn("[Coach] Failed to load session context (resume/JD):", err);
+    }
     await prepareCoachCapture(audioInput);
     await invoke("set_overlay_clickthrough", { enabled: false });
     await invoke("show_overlay");

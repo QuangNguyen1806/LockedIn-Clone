@@ -58,10 +58,39 @@ INTERVIEW_PROMPT_PATTERNS = (
 
 
 def is_stt_refusal(text: str) -> bool:
-    lowered = text.lower().strip()
-    if not lowered:
+    cleaned = text.strip()
+    if not cleaned:
         return True
-    return any(re.search(pattern, lowered) for pattern in STT_REFUSAL_PATTERNS)
+    if len(cleaned) < 50:
+        return False
+    return any(re.search(pattern, cleaned) for pattern in STT_REFUSAL_PATTERNS)
+
+
+def normalize_transcript(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s'?]", " ", text.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_duplicate_transcript(
+    text: str,
+    previous: str | None,
+    window_chars: int = 12,
+) -> bool:
+    if not previous:
+        return False
+    current = normalize_transcript(text)
+    prior = normalize_transcript(previous)
+    if not current or not prior:
+        return False
+    if current == prior:
+        return True
+    shorter = min(len(current), len(prior))
+    if shorter >= 24 and current[:24] == prior[:24]:
+        return True
+    if len(current) >= window_chars and len(prior) >= window_chars:
+        if current in prior or prior in current:
+            return True
+    return False
 
 
 def is_valid_transcript(text: str) -> bool:

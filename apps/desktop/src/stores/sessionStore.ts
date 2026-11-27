@@ -1,7 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { buildWsUrl, getStoredToken, api } from "../lib/api";
-import { requestSystemAudioStream, formatSystemAudioError, normalizeAudioInput } from "../lib/systemAudio";
+import { requestSystemAudioSource, formatSystemAudioError, normalizeAudioInput, SystemAudioSource } from "../lib/systemAudio";
+import {
+  NativeSystemAudioChunk,
+  setNativeSystemAudioHandler,
+  startNativeSystemAudioCapture,
+  stopNativeSystemAudioCapture,
+  teardownNativeSystemAudioListeners,
+} from "../lib/nativeSystemAudio";
+import { extractPcmFromWav, mergeWavBlobs, wrapPcmAsWav } from "../lib/wavAudio";
 import {
   AudioInputMode,
   CoachControlPayload,
@@ -53,6 +61,8 @@ let pingTimer: ReturnType<typeof setInterval> | null = null;
 let mediaRecorder: MediaRecorder | null = null;
 let stream: MediaStream | null = null;
 let systemStream: MediaStream | null = null;
+let preparedSystemAudioSource: SystemAudioSource | null = null;
+let nativeSystemAudioActive = false;
 let recognition: SpeechRecognitionLike | null = null;
 let reconnectAttempts = 0;
 let active = false;
@@ -71,12 +81,25 @@ let lastAudioSentAt: number | null = null;
 let vadContext: AudioContext | null = null;
 let vadAnalyser: AnalyserNode | null = null;
 let vadTimer: ReturnType<typeof setInterval> | null = null;
+let staleChunkTimer: ReturnType<typeof setInterval> | null = null;
 let vadSpeechActive = false;
+let vadSpeechOnsetMs = 0;
 let vadLastSpeechAt = 0;
+let utteranceEndInFlight = false;
+let lastUtteranceSignalAt = 0;
 let utteranceChunks: Blob[] = [];
-const SILENCE_MS = 2800;
-const SPEECH_THRESHOLD = 10;
-const MIN_UTTERANCE_BYTES = 2048;
+let utterancePcmChunks: Uint8Array[] = [];
+function clearUtteranceBuffers() {
+  utteranceChunks = [];
+  utterancePcmChunks = [];
+}
+const SILENCE_MS = 1800;
+const SPEECH_THRESHOLD = 4;
+const NATIVE_SPEECH_THRESHOLD = 1.2;
+const SPEECH_ONSET_MS = 450;
+const UTTERANCE_COOLDOWN_MS = 2000;
+const STALE_CHUNK_MS = 8000;
+const MIN_UTTERANCE_BYTES = 4096;
 
 const STT_REFUSAL_PATTERNS = [
   /\bi(?:'m| am) sorry\b/i,
@@ -94,6 +117,7 @@ const STT_REFUSAL_PATTERNS = [
 function isSttRefusal(text: string): boolean {
   const cleaned = text.trim();
   if (!cleaned) return true;
+  if (cleaned.length < 50) return false;
   return STT_REFUSAL_PATTERNS.some((pattern) => pattern.test(cleaned));
 }
 
@@ -102,6 +126,7 @@ const defaultMetrics = (): CoachMetrics => ({
   errorCount: 0,
   lastSttLatencyMs: null,
   firstTokenLatencyMs: null,
+  lastAudioSentAt: null,
   audioMode: "system",
 });
 
@@ -132,7 +157,15 @@ const state: CoachStateSnapshot = {
   metrics: defaultMetrics(),
 };
 
+function normalizeTranscript(text: string): string {
+  return text.toLowerCase().replace(/[^\w\s'?]/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function pushTranscriptFeed(entry: Omit<TranscriptFeedEntry, "id"> & { id?: string }) {
+  const last = state.transcriptFeed[state.transcriptFeed.length - 1];
+  if (last && normalizeTranscript(last.text) === normalizeTranscript(entry.text)) {
+    return;
+  }
   const next: TranscriptFeedEntry = {
     id: entry.id || `${entry.timestampMs}-${state.transcriptFeed.length}`,
     speaker: entry.speaker,
@@ -203,9 +236,9 @@ function captureErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-let recorderEncoding: "webm" | "mp4" = "webm";
+let recorderEncoding: "webm" | "mp4" | "wav" = "webm";
 
-function attachMediaRecorder(target: MediaStream) {
+async function attachMediaRecorder(target: MediaStream, attempt = 0): Promise<void> {
   if (mediaRecorder && mediaRecorder.state !== "inactive") {
     return;
   }
@@ -234,6 +267,12 @@ function attachMediaRecorder(target: MediaStream) {
         ? new MediaRecorder(target, { mimeType: candidate.mimeType })
         : new MediaRecorder(target);
       recorderEncoding = candidate.encoding;
+      console.info(
+        "[STT] MediaRecorder started:",
+        mediaRecorder.mimeType || "default",
+        "encoding:",
+        recorderEncoding,
+      );
       lastErr = undefined;
       break;
     } catch (err) {
@@ -242,6 +281,10 @@ function attachMediaRecorder(target: MediaStream) {
   }
 
   if (!mediaRecorder) {
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return attachMediaRecorder(target, attempt + 1);
+    }
     throw new Error(
       captureErrorMessage(
         lastErr,
@@ -268,9 +311,15 @@ function stopSpeechVad() {
     clearInterval(vadTimer);
     vadTimer = null;
   }
+  if (staleChunkTimer) {
+    clearInterval(staleChunkTimer);
+    staleChunkTimer = null;
+  }
   vadAnalyser = null;
   vadSpeechActive = false;
+  vadSpeechOnsetMs = 0;
   vadLastSpeechAt = 0;
+  utteranceEndInFlight = false;
   if (vadContext) {
     void vadContext.close().catch(() => undefined);
     vadContext = null;
@@ -296,41 +345,141 @@ function startSpeechVad(target: MediaStream) {
       const level = sum / bins.length;
       const now = Date.now();
       if (level > SPEECH_THRESHOLD) {
-        if (!vadSpeechActive) {
-          utteranceChunks = [];
-          clearError();
-        }
-        vadSpeechActive = true;
+        vadSpeechOnsetMs += 150;
         vadLastSpeechAt = now;
-      } else if (vadSpeechActive && now - vadLastSpeechAt >= SILENCE_MS) {
-        vadSpeechActive = false;
-        void signalUtteranceEnd();
+        if (!vadSpeechActive && vadSpeechOnsetMs >= SPEECH_ONSET_MS) {
+          clearUtteranceBuffers();
+          clearError();
+          vadSpeechActive = true;
+        }
+      } else {
+        vadSpeechOnsetMs = 0;
+        if (vadSpeechActive && now - vadLastSpeechAt >= SILENCE_MS) {
+          vadSpeechActive = false;
+          void signalUtteranceEnd();
+        }
       }
     }, 150);
+
+    staleChunkTimer = setInterval(() => {
+      if (vadSpeechActive || (utteranceChunks.length === 0 && utterancePcmChunks.length === 0)) return;
+      if (Date.now() - vadLastSpeechAt > STALE_CHUNK_MS) {
+        clearUtteranceBuffers();
+      }
+    }, 2000);
   } catch {
-    // VAD optional — utterance_end still available via ⌘⇧M
+    // VAD optional — ⌘⇧M still available
   }
 }
 
 async function signalUtteranceEnd() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   if (state.turnPhase === "your_turn" || state.turnPhase === "coaching") return;
-  if (utteranceChunks.length && mediaRecorder) {
-    const mimeType = mediaRecorder.mimeType || "audio/webm";
-    const blob = new Blob(utteranceChunks, { type: mimeType });
-    utteranceChunks = [];
-    if (blob.size >= MIN_UTTERANCE_BYTES) {
-      await sendAudioChunk(blob);
+  const now = Date.now();
+  if (utteranceEndInFlight || now - lastUtteranceSignalAt < UTTERANCE_COOLDOWN_MS) return;
+  if (!utteranceChunks.length && !utterancePcmChunks.length) return;
+
+  let blob: Blob;
+  if (nativeSystemAudioActive && utterancePcmChunks.length > 0) {
+    const total = utterancePcmChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const pcm = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of utterancePcmChunks) {
+      pcm.set(chunk, offset);
+      offset += chunk.length;
     }
-  } else {
+    utterancePcmChunks = [];
     utteranceChunks = [];
+    blob = wrapPcmAsWav(pcm, 16000);
+  } else if (nativeSystemAudioActive && utteranceChunks.length > 0) {
+    blob = await mergeWavBlobs(utteranceChunks, 16000);
+    utteranceChunks = [];
+    utterancePcmChunks = [];
+  } else {
+    const mimeType = mediaRecorder?.mimeType || "audio/webm";
+    blob = new Blob(utteranceChunks, { type: mimeType });
+    utteranceChunks = [];
+    utterancePcmChunks = [];
+  }
+  if (blob.size < MIN_UTTERANCE_BYTES) return;
+
+  utteranceEndInFlight = true;
+  lastUtteranceSignalAt = now;
+  try {
+    await sendAudioChunk(blob);
+  } finally {
+    utteranceEndInFlight = false;
   }
   ws.send(JSON.stringify({ type: "control", action: "utterance_end" }));
+}
+
+function handleNativeSystemAudioChunk(chunk: NativeSystemAudioChunk) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !active) return;
+  if (state.turnPhase === "your_turn" || state.turnPhase === "coaching") return;
+
+  const binary = atob(chunk.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+
+  const now = Date.now();
+  const level = chunk.level;
+
+  if (level > NATIVE_SPEECH_THRESHOLD) {
+    vadSpeechOnsetMs += 150;
+    vadLastSpeechAt = now;
+    if (!vadSpeechActive && vadSpeechOnsetMs >= SPEECH_ONSET_MS) {
+      clearUtteranceBuffers();
+      clearError();
+      vadSpeechActive = true;
+    }
+    if (vadSpeechActive) {
+      utterancePcmChunks.push(extractPcmFromWav(bytes));
+    }
+  } else {
+    vadSpeechOnsetMs = 0;
+    if (vadSpeechActive && now - vadLastSpeechAt >= SILENCE_MS) {
+      vadSpeechActive = false;
+      void signalUtteranceEnd();
+    }
+  }
+}
+
+function startNativeSystemVadTimer() {
+  if (vadTimer) return;
+  vadTimer = setInterval(() => {
+    if (!vadSpeechActive || !ws || ws.readyState !== WebSocket.OPEN || !active) return;
+    if (Date.now() - vadLastSpeechAt >= SILENCE_MS) {
+      vadSpeechActive = false;
+      vadSpeechOnsetMs = 0;
+      void signalUtteranceEnd();
+    }
+  }, 150);
+
+  staleChunkTimer = setInterval(() => {
+    if (vadSpeechActive || (utteranceChunks.length === 0 && utterancePcmChunks.length === 0)) return;
+    if (Date.now() - vadLastSpeechAt > STALE_CHUNK_MS) {
+      clearUtteranceBuffers();
+    }
+  }, 2000);
+}
+
+async function startNativeSystemAudioPipeline() {
+  recorderEncoding = "wav";
+  nativeSystemAudioActive = true;
+  clearUtteranceBuffers();
+  vadSpeechActive = false;
+  vadSpeechOnsetMs = 0;
+  vadLastSpeechAt = 0;
+  setNativeSystemAudioHandler(handleNativeSystemAudioChunk);
+  startNativeSystemVadTimer();
+  await startNativeSystemAudioCapture();
 }
 
 async function sendAudioChunk(blob: Blob) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   lastAudioSentAt = Date.now();
+  state.metrics.lastAudioSentAt = lastAudioSentAt;
+  console.info("[STT] Sending audio chunk:", blob.size, "bytes", "encoding:", recorderEncoding);
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -343,6 +492,7 @@ async function sendAudioChunk(blob: Blob) {
       sampleRate: 16000,
     }),
   );
+  notify();
 }
 
 function sendTranscript(text: string, isFinal: boolean, speaker: "interviewer" | "user" = "interviewer") {
@@ -411,7 +561,7 @@ function queueSuggestionUpdate(content: string, outputId: string, isFinal: boole
 
 function stopCaptureTracks() {
   stopSpeechVad();
-  utteranceChunks = [];
+  clearUtteranceBuffers();
   recognition?.stop();
   recognition = null;
   mediaRecorder?.stop();
@@ -420,6 +570,13 @@ function stopCaptureTracks() {
   stream = null;
   systemStream?.getTracks().forEach((track) => track.stop());
   systemStream = null;
+  preparedSystemAudioSource = null;
+  if (nativeSystemAudioActive) {
+    nativeSystemAudioActive = false;
+    setNativeSystemAudioHandler(null);
+    void stopNativeSystemAudioCapture();
+  }
+  recorderEncoding = "webm";
   state.listeningMode = "none";
 }
 
@@ -504,13 +661,42 @@ async function startBrowserSpeech(captureSpeaker: "interviewer" | "user") {
 
 function attachSystemStream(target: MediaStream) {
   stream = target;
-  attachMediaRecorder(target);
+  void attachMediaRecorder(target);
   state.listeningMode = "system";
+}
+
+async function tryBrowserSpeech(captureSpeaker: "interviewer" | "user"): Promise<boolean> {
+  try {
+    return await startBrowserSpeech(captureSpeaker);
+  } catch {
+    return false;
+  }
+}
+
+async function startMicCapture() {
+  const browserStarted = await tryBrowserSpeech("interviewer");
+  if (browserStarted) {
+    state.listeningMode = "browser";
+    notify();
+    return;
+  }
+
+  const micStream = stream || (await requestMicrophone());
+  if (!stream) stream = micStream;
+  await attachMediaRecorder(micStream);
+  state.listeningMode = "server";
+  notify();
 }
 
 async function startCaptureFromPrepared() {
   try {
     if (audioInput === "system") {
+      if (preparedSystemAudioSource?.kind === "native") {
+        await startNativeSystemAudioPipeline();
+        state.listeningMode = "system";
+        notify();
+        return;
+      }
       if (!systemStream) {
         setFatalError("System audio was not prepared. Click Start coaching again.");
         return;
@@ -521,17 +707,24 @@ async function startCaptureFromPrepared() {
     }
 
     if (audioInput === "both") {
-      if (systemStream) {
+      if (preparedSystemAudioSource?.kind === "native") {
+        await startNativeSystemAudioPipeline();
+      } else if (systemStream) {
         attachSystemStream(systemStream);
       }
-      const browserStarted =
-        !("__TAURI_INTERNALS__" in window) && (await startBrowserSpeech("user"));
-      state.listeningMode = systemStream && browserStarted ? "both" : browserStarted ? "browser" : "system";
+      const browserStarted = await tryBrowserSpeech("user");
+      state.listeningMode =
+        (preparedSystemAudioSource?.kind === "native" || systemStream) && browserStarted
+          ? "both"
+          : browserStarted
+            ? "browser"
+            : preparedSystemAudioSource?.kind === "native" || systemStream
+              ? "system"
+              : "none";
       notify();
       return;
     }
 
-    // Desktop WebKit: browser speech recognition is unreliable — prefer server STT.
     if (mediaRecorder && mediaRecorder.state === "recording") {
       if (stream) startSpeechVad(stream);
       state.listeningMode = "server";
@@ -539,17 +732,7 @@ async function startCaptureFromPrepared() {
       return;
     }
 
-    const browserStarted =
-      !("__TAURI_INTERNALS__" in window) && (await startBrowserSpeech("user"));
-    if (!browserStarted) {
-      const micStream = stream || (await requestMicrophone());
-      if (!stream) stream = micStream;
-      attachMediaRecorder(micStream);
-      state.listeningMode = "server";
-    } else {
-      state.listeningMode = "browser";
-    }
-    notify();
+    await startMicCapture();
   } catch (err) {
     const message = captureErrorMessage(err, "Could not start audio capture.");
     setFatalError(message);
@@ -726,6 +909,10 @@ async function connect() {
         setFatalError(msg);
       }
     }
+
+    if (message.type === "debug.audio_received") {
+      console.info("[STT] Backend received audio:", payload.bytes, "bytes", payload.encoding || "");
+    }
   };
 
   ws.onclose = () => {
@@ -812,17 +999,22 @@ export async function prepareCoachCapture(nextAudioInput: AudioInputMode) {
   stopCaptureTracks();
   systemStream?.getTracks().forEach((track) => track.stop());
   systemStream = null;
+  preparedSystemAudioSource = null;
   stream = null;
 
   if (audioInput === "system" || audioInput === "both") {
     try {
-      systemStream = await requestSystemAudioStream();
-      if (!systemStream.getAudioTracks().length) {
-        systemStream.getTracks().forEach((track) => track.stop());
-        systemStream = null;
-        throw new Error(
-          "Screen share did not include an audio track. Use Microphone mode instead.",
-        );
+      preparedSystemAudioSource = await requestSystemAudioSource();
+      if (preparedSystemAudioSource.kind === "display-media") {
+        systemStream = preparedSystemAudioSource.stream;
+        if (!systemStream.getAudioTracks().length) {
+          systemStream.getTracks().forEach((track) => track.stop());
+          systemStream = null;
+          preparedSystemAudioSource = null;
+          throw new Error(
+            "Screen share did not include an audio track. Use Microphone mode instead.",
+          );
+        }
       }
     } catch (err) {
       throw new Error(formatSystemAudioError(err));
@@ -832,7 +1024,8 @@ export async function prepareCoachCapture(nextAudioInput: AudioInputMode) {
   if (audioInput === "mic" || audioInput === "both") {
     const micStream = await requestMicrophone();
     if (audioInput === "mic") {
-      attachMediaRecorder(micStream);
+      stream = micStream;
+      await attachMediaRecorder(micStream);
     }
   }
 }
@@ -908,6 +1101,7 @@ export async function stopCoachSession() {
   setFsm("ending");
   stopPing();
   stopCaptureTracks();
+  await teardownNativeSystemAudioListeners().catch(() => undefined);
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "control", action: "stop" }));
     ws.close();
